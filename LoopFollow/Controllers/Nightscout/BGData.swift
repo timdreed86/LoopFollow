@@ -2,6 +2,7 @@
 // BGData.swift
 
 import Foundation
+import WidgetKit
 
 extension MainViewController {
     /// Number of days of BG history to request from the source. One extra day is
@@ -326,6 +327,7 @@ extension MainViewController {
             // Live Activity update
             #if !targetEnvironment(macCatalyst)
                 LiveActivityManager.shared.refreshFromCurrentState(reason: "bg")
+                HomeWidgetPublisher.publish(entries: entries)
             #endif
 
             // Update contact
@@ -340,6 +342,49 @@ extension MainViewController {
                     )
             }
             Storage.shared.lastBGChecked.value = Date()
+        }
+    }
+}
+
+// MARK: - Home screen widget
+
+/// Writes the latest readings for the home screen widget into the App Group and
+/// asks WidgetKit to redraw it, at most once per new reading.
+enum HomeWidgetPublisher {
+    private static var lastPublished: HomeWidgetData?
+    private static var lastReloadAt: Date = .distantPast
+    /// Readings kept for the widget graph.
+    private static let window: TimeInterval = 3 * 60 * 60
+    /// Guards against bursts (backfill, repeated fetches of the same data).
+    private static let minReloadInterval: TimeInterval = 60
+
+    /// Call on the main thread with readings sorted oldest first.
+    static func publish(entries: [ShareGlucoseData]) {
+        guard entries.count >= 2 else { return }
+        let latest = entries[entries.count - 1]
+        let prior = entries[entries.count - 2]
+        let cutoff = latest.date - window
+        let readings = entries
+            .filter { $0.date >= cutoff && $0.sgv > 0 }
+            .map { HomeWidgetReading(date: $0.date, mgdl: Double($0.sgv)) }
+
+        let data = HomeWidgetData(
+            readings: readings,
+            trendCode: latest.direction,
+            deltaMgdl: Double(latest.sgv - prior.sgv),
+            unit: PreferredGlucoseUnit.snapshotUnit().rawValue
+        )
+        guard data != lastPublished else { return }
+
+        let now = Date()
+        let isNewReading = data.latest?.date != lastPublished?.latest?.date
+        guard isNewReading || now.timeIntervalSince(lastReloadAt) >= minReloadInterval else { return }
+
+        lastPublished = data
+        lastReloadAt = now
+        DispatchQueue.global(qos: .utility).async {
+            HomeWidgetStore.save(data)
+            WidgetCenter.shared.reloadTimelines(ofKind: HomeWidgetStore.widgetKind)
         }
     }
 }

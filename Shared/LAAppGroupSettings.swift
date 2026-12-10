@@ -233,3 +233,49 @@ enum LAAppGroupSettings {
         defaults?.bool(forKey: Keys.showDisplayName) ?? false
     }
 }
+
+// MARK: - Home screen widget data
+
+/// One glucose reading for the home screen widget graph (mg/dL, Unix seconds).
+struct HomeWidgetReading: Codable, Equatable {
+    let date: TimeInterval
+    let mgdl: Double
+}
+
+/// What the app hands the home screen / lock screen widget through the App Group.
+/// Readings are oldest first and cover roughly the last 3 hours.
+struct HomeWidgetData: Codable, Equatable {
+    let readings: [HomeWidgetReading]
+    /// Dexcom / Nightscout direction code of the newest reading, e.g. "FortyFiveUp".
+    let trendCode: String?
+    /// Change from the previous reading, in mg/dL.
+    let deltaMgdl: Double
+    /// GlucoseSnapshot.Unit raw value ("mgdl" or "mmol").
+    let unit: String
+
+    var latest: HomeWidgetReading? { readings.last }
+}
+
+/// Atomic JSON file in the App Group container, shared by the app (writer) and
+/// the widget extension (reader).
+enum HomeWidgetStore {
+    /// WidgetKit kind of the home screen glucose widget.
+    static let widgetKind = "LoopFollowGlucoseWidget"
+    private static let fileName = "home_widget_glucose.json"
+
+    private static func fileURL() -> URL? {
+        FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: AppGroupID.current())?
+            .appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    static func save(_ data: HomeWidgetData) {
+        guard let url = fileURL(), let encoded = try? JSONEncoder().encode(data) else { return }
+        try? encoded.write(to: url, options: [.atomic])
+    }
+
+    static func load() -> HomeWidgetData? {
+        guard let url = fileURL(), let raw = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(HomeWidgetData.self, from: raw)
+    }
+}
