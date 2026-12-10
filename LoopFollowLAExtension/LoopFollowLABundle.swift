@@ -1,6 +1,7 @@
 // LoopFollow
 // LoopFollowLABundle.swift
 
+import Charts
 import SwiftUI
 import WidgetKit
 
@@ -23,10 +24,11 @@ struct LoopFollowGlucoseWidget: Widget {
             GlucoseWidgetView(entry: entry)
         }
         .configurationDisplayName("Glucose")
-        .description("Latest glucose, trend and the last 3 hours.")
+        .description("Latest glucose, trend and the last 6 hours.")
         .supportedFamilies([
             .systemSmall,
             .systemMedium,
+            .systemLarge,
             .accessoryRectangular,
             .accessoryCircular,
             .accessoryInline,
@@ -189,6 +191,17 @@ private enum HWFormat {
         return "\(m / 60) h \(m % 60) min ago"
     }
 
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.timeStyle = .short
+        f.dateStyle = .none
+        return f
+    }()
+
+    static func time(_ date: Date) -> String {
+        timeFormatter.string(from: date)
+    }
+
     static func shortAge(_ entry: GlucoseWidgetEntry) -> String {
         let m = entry.minutesAgo
         return m < 60 ? "\(m)m" : "\(m / 60)h"
@@ -219,11 +232,13 @@ struct GlucoseWidgetView: View {
         case .accessoryInline:
             GlucoseInlineView(entry: entry)
                 .containerBackground(for: .widget) { Color.clear }
-        case .systemMedium:
-            HStack(spacing: 12) {
-                GlucoseSummaryView(entry: entry)
-                    .frame(maxWidth: 130, alignment: .leading)
-                GlucoseGraphView(entry: entry)
+        case .systemMedium, .systemLarge:
+            // Same layout as Loop's lock screen Live Activity: chart on top,
+            // bottom row with current BG, delta and update time.
+            VStack(spacing: 6) {
+                GlucoseChartView(entry: entry)
+                GlucoseBottomRowView(entry: entry)
+                    .frame(height: family == .systemLarge ? 56 : 44)
             }
             .containerBackground(.fill.tertiary, for: .widget)
         default:
@@ -294,44 +309,191 @@ private struct GlucoseSummaryView: View {
     }
 }
 
-/// Dot graph of the last 3 hours with the low/high lines.
-private struct GlucoseGraphView: View {
+/// Glucose chart modeled on Loop's Live Activity chart (Loop Widget Extension/
+/// Live Activity/ChartView.swift): Swift Charts dots (symbol size 10) colored
+/// green / orange / red, the target range as a shaded band, a light cyan plot
+/// background, leading y-axis labels, hourly x-axis labels and faint dashed grid
+/// lines. Loop's history-only mode shows 6 hours; LoopFollow has no prediction.
+private struct GlucoseChartView: View {
+    let entry: GlucoseWidgetEntry
+
+    private static let historyWindow: TimeInterval = 6 * 60 * 60
+
+    private struct Point: Identifiable {
+        let id: Int
+        let x: Date
+        let y: Double
+        let color: String
+    }
+
+    var body: some View {
+        let data = entry.data
+        let unit = data.map(HWFormat.unit) ?? .mgdl
+        let toDisplay: (Double) -> Double = { unit == .mmol ? GlucoseConversion.toMmol($0) : $0 }
+        let latest = data?.latest.map { Date(timeIntervalSince1970: $0.date) } ?? entry.date
+        let start = LoopChartAxis.adjustedStart(latest.addingTimeInterval(-Self.historyWindow))
+        let end = LoopChartAxis.adjustedEnd(latest)
+        let readings = (data?.readings ?? []).filter { $0.date >= start.timeIntervalSince1970 }
+        let points: [Point] = readings.enumerated().map { i, r in
+            let color: String
+            if entry.isStale {
+                color = "Stale"
+            } else if r.mgdl < entry.lowMgdl {
+                color = "Low"
+            } else if r.mgdl > entry.highMgdl {
+                color = "High"
+            } else {
+                color = "Good"
+            }
+            return Point(id: i, x: Date(timeIntervalSince1970: r.date), y: toDisplay(r.mgdl), color: color)
+        }
+        let low = toDisplay(entry.lowMgdl)
+        let high = toDisplay(entry.highMgdl)
+        let marks = LoopChartAxis.yAxisMarks(points: points.map(\.y) + [low, high], isMmol: unit == .mmol)
+
+        Chart {
+            RectangleMark(
+                xStart: .value("Start", start),
+                xEnd: .value("End", end),
+                yStart: .value("Glucose range", low),
+                yEnd: .value("Glucose range", high)
+            )
+            .foregroundStyle(.primary)
+            .opacity(0.3)
+
+            ForEach(points) { item in
+                PointMark(
+                    x: .value("Date", item.x),
+                    y: .value("Glucose level", item.y)
+                )
+                .symbolSize(10)
+                .foregroundStyle(by: .value("Color", item.color))
+            }
+        }
+        .chartForegroundStyleScale([
+            "Good": Color.green,
+            "High": Color.orange,
+            "Low": Color.red,
+            "Stale": Color.gray,
+        ])
+        .chartPlotStyle { plotContent in
+            plotContent.background(.cyan.opacity(0.15))
+        }
+        .chartLegend(.hidden)
+        .chartXScale(domain: start ... end)
+        .chartYScale(domain: (marks.first ?? 0) ... (marks.last ?? 400))
+        .chartYAxis {
+            AxisMarks(position: .leading) { _ in
+                AxisValueLabel().foregroundStyle(Color.primary)
+                AxisGridLine(stroke: .init(lineWidth: 0.1, dash: [2, 3]))
+                    .foregroundStyle(Color.primary)
+            }
+        }
+        .chartXAxis {
+            AxisMarks(position: .automatic, values: .stride(by: .hour)) { _ in
+                AxisValueLabel(format: .dateTime.hour(.twoDigits(amPM: .narrow)), anchor: .top)
+                    .foregroundStyle(Color.primary)
+                AxisGridLine(stroke: .init(lineWidth: 0.1, dash: [2, 3]))
+                    .foregroundStyle(Color.primary)
+            }
+        }
+    }
+}
+
+/// Bottom row like Loop's Live Activity: current BG with arrow, delta, updated time.
+private struct GlucoseBottomRowView: View {
     let entry: GlucoseWidgetEntry
 
     var body: some View {
-        let readings = entry.data?.readings ?? []
-        let window: TimeInterval = 3 * 60 * 60
-        let xEnd = max(entry.date.timeIntervalSince1970, readings.last?.date ?? 0)
-        let xStart = xEnd - window
-        let shown = readings.filter { $0.date >= xStart }
-        let values = shown.map(\.mgdl)
-        let yMin = min(40, (values.min() ?? 40) - 10, entry.lowMgdl - 20)
-        let yMax = max(250, (values.max() ?? 250) + 10, entry.highMgdl + 20)
-
-        GeometryReader { geo in
-            let w = geo.size.width
-            let h = geo.size.height
-            let x: (TimeInterval) -> CGFloat = { CGFloat(($0 - xStart) / window) * w }
-            let y: (Double) -> CGFloat = { h - CGFloat(($0 - yMin) / (yMax - yMin)) * h }
-
-            ZStack(alignment: .topLeading) {
-                ForEach([entry.lowMgdl, entry.highMgdl], id: \.self) { line in
-                    Path { p in
-                        p.move(to: CGPoint(x: 0, y: y(line)))
-                        p.addLine(to: CGPoint(x: w, y: y(line)))
-                    }
-                    .stroke(Color.secondary.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                }
-                ForEach(shown.indices, id: \.self) { i in
-                    let r = shown[i]
-                    Circle()
-                        .fill(HWFormat.color(r.mgdl, entry: entry))
-                        .frame(width: 4.5, height: 4.5)
-                        .position(x: x(r.date), y: y(r.mgdl))
-                }
+        if let data = entry.data, let latest = data.latest {
+            let unit = HWFormat.unit(data)
+            HStack {
+                Spacer()
+                Text(verbatim: HWFormat.glucose(latest.mgdl, unit: unit) + (entry.isStale ? "" : HWFormat.arrow(data.trendCode)))
+                    .font(.title)
+                    .fontWeight(.heavy)
+                    .foregroundStyle(HWFormat.color(latest.mgdl, entry: entry))
+                    .strikethrough(entry.isStale)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                Spacer()
+                Divider().background(.secondary)
+                Spacer()
+                item(
+                    value: entry.isStale ? "--" : "\(HWFormat.delta(data.deltaMgdl, unit: unit))",
+                    title: unit.displayName
+                )
+                Spacer()
+                Divider().background(.secondary)
+                Spacer()
+                item(
+                    value: HWFormat.time(Date(timeIntervalSince1970: latest.date)),
+                    title: entry.isStale ? "No recent data" : HWFormat.age(entry)
+                )
+                Spacer()
             }
+        } else {
+            Text("No recent data")
+                .font(.headline)
+                .foregroundStyle(.secondary)
         }
-        .padding(.vertical, 4)
+    }
+
+    private func item(value: String, title: String) -> some View {
+        VStack(alignment: .center) {
+            Text(verbatim: value)
+                .font(.headline)
+                .fontWeight(.heavy)
+                .foregroundStyle(entry.isStale ? Color.gray : Color.primary)
+                .lineLimit(1)
+            Text(verbatim: title)
+                .font(.caption2)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+    }
+}
+
+/// Ported from Loop's ChartAxisGenerator.getYAxis and LiveActivityManager's
+/// half-hour chart edge adjustments.
+private enum LoopChartAxis {
+    static func yAxisMarks(points: [Double], isMmol: Bool) -> [Double] {
+        // Loop always includes its default display bound of 100...175 mg/dL.
+        let bound = isMmol ? [GlucoseConversion.toMmol(100), GlucoseConversion.toMmol(175)] : [100.0, 175.0]
+        let sorted = (points + bound).sorted()
+        guard let first = sorted.first, let lastPar = sorted.last else { return [] }
+        let maxSegmentCount = 4.0
+        let minSegmentCount = 2.0
+        let multiple: Double = isMmol ? 1 : 25
+        let last = abs(lastPar - first) < Double.ulpOfOne ? lastPar + 1 : lastPar
+        let firstValue = first - first.truncatingRemainder(dividingBy: multiple)
+        let remainder = last.truncatingRemainder(dividingBy: multiple)
+        let lastValue = remainder == 0 ? last : last + (multiple - remainder)
+        let distance = lastValue - firstValue
+        var currentMultiple = multiple
+        var segmentCount = distance / currentMultiple
+        while segmentCount > maxSegmentCount {
+            currentMultiple += multiple
+            segmentCount = distance / currentMultiple
+        }
+        segmentCount = max(ceil(segmentCount), minSegmentCount)
+        return (0 ... Int(segmentCount)).map { firstValue + Double($0) * currentMultiple }
+    }
+
+    /// HH:31–HH:59 pulls back to HH:30 so the first hour label is not cut off.
+    static func adjustedStart(_ date: Date) -> Date {
+        let calendar = Calendar.current
+        guard calendar.component(.minute, from: date) > 30,
+              let hour = calendar.dateInterval(of: .hour, for: date)?.start else { return date }
+        return hour.addingTimeInterval(30 * 60)
+    }
+
+    /// HH:00–HH:29 pushes forward to HH:30 so the last hour label is not cut off.
+    static func adjustedEnd(_ date: Date) -> Date {
+        let calendar = Calendar.current
+        guard calendar.component(.minute, from: date) < 30,
+              let hour = calendar.dateInterval(of: .hour, for: date)?.start else { return date }
+        return hour.addingTimeInterval(30 * 60)
     }
 }
 

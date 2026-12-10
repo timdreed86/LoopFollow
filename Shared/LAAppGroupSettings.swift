@@ -243,7 +243,7 @@ struct HomeWidgetReading: Codable, Equatable {
 }
 
 /// What the app hands the home screen / lock screen widget through the App Group.
-/// Readings are oldest first and cover roughly the last 3 hours.
+/// Readings are oldest first and cover roughly the last 6 hours.
 struct HomeWidgetData: Codable, Equatable {
     let readings: [HomeWidgetReading]
     /// Dexcom / Nightscout direction code of the newest reading, e.g. "FortyFiveUp".

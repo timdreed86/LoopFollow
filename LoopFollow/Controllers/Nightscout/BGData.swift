@@ -353,8 +353,8 @@ extension MainViewController {
 enum HomeWidgetPublisher {
     private static var lastPublished: HomeWidgetData?
     private static var lastReloadAt: Date = .distantPast
-    /// Readings kept for the widget graph.
-    private static let window: TimeInterval = 3 * 60 * 60
+    /// Readings kept for the widget graph (Loop's history-only chart shows 6 h).
+    private static let window: TimeInterval = 6 * 60 * 60
     /// Guards against bursts (backfill, repeated fetches of the same data).
     private static let minReloadInterval: TimeInterval = 60
 
