@@ -279,3 +279,125 @@ enum HomeWidgetStore {
         return try? JSONDecoder().decode(HomeWidgetData.self, from: raw)
     }
 }
+
+// MARK: - Home screen widget: fetching on its own
+
+/// Where the widget can fetch readings itself when the app hasn't handed it a
+/// fresh one (iOS limits how often a backgrounded app may redraw a widget).
+/// Written by the app into the App Group; read by the widget extension.
+struct HomeWidgetSource: Codable, Equatable {
+    var nightscoutURL: String
+    var nightscoutToken: String
+    var dexcomUsername: String
+    var dexcomPassword: String
+    /// "US" or anything else for outside the US, as in Storage.shareServer.
+    var dexcomServer: String
+
+    private static let key = "homeWidgetSource"
+    private static var defaults: UserDefaults? { UserDefaults(suiteName: AppGroupID.current()) }
+
+    static func save(_ source: HomeWidgetSource) {
+        guard let data = try? JSONEncoder().encode(source) else { return }
+        if defaults?.data(forKey: key) != data { defaults?.set(data, forKey: key) }
+    }
+
+    static func load() -> HomeWidgetSource? {
+        guard let data = defaults?.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(HomeWidgetSource.self, from: data)
+    }
+}
+
+/// The widget's own fetch: the last 6 hours from Nightscout, or else Dexcom Share.
+enum HomeWidgetFetcher {
+    private static let window: TimeInterval = 6 * 60 * 60
+
+    /// Fetches, saves to the App Group and returns the new data; nil on any failure.
+    static func fetch(_ source: HomeWidgetSource, unit: String, now: Date = Date()) async -> HomeWidgetData? {
+        var readings: [(date: TimeInterval, mgdl: Int, direction: String?)]?
+        if !source.nightscoutURL.isEmpty {
+            readings = await nightscout(source, now: now)
+        }
+        if readings == nil, !source.dexcomUsername.isEmpty, !source.dexcomPassword.isEmpty {
+            readings = await dexcom(source)
+        }
+        guard let sorted = readings?.filter({ $0.mgdl > 0 }).sorted(by: { $0.date < $1.date }), sorted.count >= 2 else { return nil }
+        let latest = sorted[sorted.count - 1]
+        let prior = sorted[sorted.count - 2]
+        let cutoff = latest.date - window
+        let data = HomeWidgetData(
+            readings: sorted.filter { $0.date >= cutoff }.map { HomeWidgetReading(date: $0.date, mgdl: Double($0.mgdl)) },
+            trendCode: latest.direction,
+            deltaMgdl: Double(latest.mgdl - prior.mgdl),
+            unit: unit
+        )
+        // Never replace newer data the app wrote meanwhile.
+        if let saved = HomeWidgetStore.load(), let savedLatest = saved.latest?.date, savedLatest >= latest.date { return saved }
+        HomeWidgetStore.save(data)
+        return data
+    }
+
+    private static func nightscout(_ source: HomeWidgetSource, now: Date) async -> [(date: TimeInterval, mgdl: Int, direction: String?)]? {
+        var components = URLComponents(string: source.nightscoutURL)
+        components?.path = "/api/v1/entries/sgv.json"
+        var items = [
+            URLQueryItem(name: "find[date][$gte]", value: String(Int((now.timeIntervalSince1970 - window) * 1000))),
+            URLQueryItem(name: "count", value: "100"),
+        ]
+        if !source.nightscoutToken.isEmpty { items.append(URLQueryItem(name: "token", value: source.nightscoutToken)) }
+        components?.queryItems = items
+        guard let url = components?.url else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let rows = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else { return nil }
+        return rows.compactMap { row in
+            guard let sgv = (row["sgv"] as? NSNumber)?.intValue, let ms = (row["date"] as? NSNumber)?.doubleValue else { return nil }
+            return (ms / 1000, sgv, row["direction"] as? String)
+        }
+    }
+
+    // Same calls as the ShareClient pod the app uses (loopandlearn/dexcom-share-client-swift).
+    private static let dexcomApplicationID = "d89443d2-327c-4a6f-89e5-496bbb0317db"
+
+    private static func dexcomPOST(_ server: String, _ path: String, query: [URLQueryItem] = [], body: [String: String]? = nil) async -> Any? {
+        guard var components = URLComponents(string: server + path) else { return nil }
+        if !query.isEmpty { components.queryItems = query }
+        guard let url = components.url else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 12
+        request.addValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.addValue("application/json", forHTTPHeaderField: "Accept")
+        request.addValue("Dexcom Share/3.0.2.11 CFNetwork/711.2.23 Darwin/14.0.0", forHTTPHeaderField: "User-Agent")
+        if let body { request.httpBody = try? JSONSerialization.data(withJSONObject: body) }
+        guard let (data, _) = try? await URLSession.shared.data(for: request) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data, options: .allowFragments)
+    }
+
+    private static func dexcom(_ source: HomeWidgetSource) async -> [(date: TimeInterval, mgdl: Int, direction: String?)]? {
+        let server = source.dexcomServer == "US" ? "https://share2.dexcom.com" : "https://shareous1.dexcom.com"
+        guard let accountID = await dexcomPOST(server, "/ShareWebServices/Services/General/AuthenticatePublisherAccount",
+                                               body: ["accountName": source.dexcomUsername, "password": source.dexcomPassword,
+                                                      "applicationId": dexcomApplicationID]) as? String,
+              let session = await dexcomPOST(server, "/ShareWebServices/Services/General/LoginPublisherAccountById",
+                                             body: ["accountId": accountID, "password": source.dexcomPassword,
+                                                    "applicationId": dexcomApplicationID]) as? String,
+              let rows = await dexcomPOST(server, "/ShareWebServices/Services/Publisher/ReadPublisherLatestGlucoseValues",
+                                          query: [URLQueryItem(name: "sessionId", value: session),
+                                                  URLQueryItem(name: "minutes", value: "360"),
+                                                  URLQueryItem(name: "maxCount", value: "72")]) as? [[String: Any]]
+        else { return nil }
+        let trends = ["", "DoubleUp", "SingleUp", "FortyFiveUp", "Flat", "FortyFiveDown", "SingleDown", "DoubleDown", "NOT COMPUTABLE", "RATE OUT OF RANGE"]
+        return rows.compactMap { row in
+            // WT looks like "Date(1765400000000)" or "Date(1765400000000-0800)": the first run of digits is ms.
+            guard let value = (row["Value"] as? NSNumber)?.intValue, let wt = row["WT"] as? String,
+                  let open = wt.firstIndex(of: "("),
+                  let ms = Double(String(wt[wt.index(after: open)...].prefix(while: \.isNumber))) else { return nil }
+            var direction: String?
+            if let code = row["Trend"] as? String { direction = code == "NotComputable" ? "NOT COMPUTABLE" : code == "RateOutOfRange" ? "RATE OUT OF RANGE" : code }
+            else if let n = (row["Trend"] as? NSNumber)?.intValue, n >= 0, n < trends.count { direction = trends[n] }
+            return (ms / 1000, value, direction)
+        }
+    }
+}

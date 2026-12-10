@@ -88,12 +88,28 @@ struct GlucoseWidgetProvider: TimelineProvider {
         completion(entry.data == nil && context.isPreview ? .sample : entry)
     }
 
+    /// A reading this old (or none) makes the widget fetch on its own before drawing.
+    static let fetchWhenOlderThan: TimeInterval = 5 * 60
+
     func getTimeline(in _: Context, completion: @escaping (Timeline<GlucoseWidgetEntry>) -> Void) {
-        let now = Date()
-        let first = currentEntry(at: now)
-        guard let latestDate = first.latestDate else {
-            completion(Timeline(entries: [first], policy: .after(now.addingTimeInterval(15 * 60))))
+        let saved = currentEntry(at: Date())
+        let age = saved.latestDate.map { Date().timeIntervalSince($0) } ?? .infinity
+        guard age > Self.fetchWhenOlderThan, let source = HomeWidgetSource.load() else {
+            completion(timeline(from: saved))
             return
+        }
+        // The app may be suspended and iOS limits how often it can redraw the
+        // widget, so the widget fetches the newest readings itself.
+        Task {
+            _ = await HomeWidgetFetcher.fetch(source, unit: saved.data?.unit ?? "mgdl")
+            completion(timeline(from: currentEntry(at: Date())))
+        }
+    }
+
+    private func timeline(from first: GlucoseWidgetEntry) -> Timeline<GlucoseWidgetEntry> {
+        let now = first.date
+        guard let latestDate = first.latestDate else {
+            return Timeline(entries: [first], policy: .after(now.addingTimeInterval(5 * 60)))
         }
 
         // One entry per minute, aligned to the reading time so "min ago" ticks
@@ -114,7 +130,10 @@ struct GlucoseWidgetProvider: TimelineProvider {
             }
             k += 1
         }
-        completion(Timeline(entries: entries, policy: .atEnd))
+        // Ask to be woken just after the next reading is due (every 5 min);
+        // iOS decides the real time within the widget's daily budget.
+        let nextReading = latestDate.addingTimeInterval(5 * 60 + 30)
+        return Timeline(entries: entries, policy: .after(max(nextReading, now.addingTimeInterval(5 * 60))))
     }
 
     private func currentEntry(at date: Date) -> GlucoseWidgetEntry {

@@ -368,6 +368,14 @@ enum HomeWidgetPublisher {
             .filter { $0.date >= cutoff && $0.sgv > 0 }
             .map { HomeWidgetReading(date: $0.date, mgdl: Double($0.sgv)) }
 
+        HomeWidgetSource.save(HomeWidgetSource(
+            nightscoutURL: Storage.shared.url.value,
+            nightscoutToken: Storage.shared.token.value,
+            dexcomUsername: Storage.shared.shareUserName.value,
+            dexcomPassword: Storage.shared.sharePassword.value,
+            dexcomServer: Storage.shared.shareServer.value
+        ))
+
         let data = HomeWidgetData(
             readings: readings,
             trendCode: latest.direction,
