@@ -260,6 +260,13 @@ struct GlucoseWidgetView: View {
                     .frame(height: family == .systemLarge ? 56 : 44)
             }
             .containerBackground(.fill.tertiary, for: .widget)
+        case .systemSmall:
+            // Tim 2026-12-11: the small widget shows the graph too: BG on top, last 3 hours below.
+            VStack(alignment: .leading, spacing: 4) {
+                GlucoseSmallHeaderView(entry: entry)
+                GlucoseChartView(entry: entry, compact: true)
+            }
+            .containerBackground(.fill.tertiary, for: .widget)
         default:
             GlucoseSummaryView(entry: entry)
                 .containerBackground(.fill.tertiary, for: .widget)
@@ -335,8 +342,10 @@ private struct GlucoseSummaryView: View {
 /// lines. Loop's history-only mode shows 6 hours; LoopFollow has no prediction.
 private struct GlucoseChartView: View {
     let entry: GlucoseWidgetEntry
+    /// Small widget: 3 hours, no x-axis labels.
+    var compact: Bool = false
 
-    private static let historyWindow: TimeInterval = 6 * 60 * 60
+    private var historyWindow: TimeInterval { (compact ? 3 : 6) * 60 * 60 }
 
     private struct Point: Identifiable {
         let id: Int
@@ -350,7 +359,7 @@ private struct GlucoseChartView: View {
         let unit = data.map(HWFormat.unit) ?? .mgdl
         let toDisplay: (Double) -> Double = { unit == .mmol ? GlucoseConversion.toMmol($0) : $0 }
         let latest = data?.latest.map { Date(timeIntervalSince1970: $0.date) } ?? entry.date
-        let start = LoopChartAxis.adjustedStart(latest.addingTimeInterval(-Self.historyWindow))
+        let start = LoopChartAxis.adjustedStart(latest.addingTimeInterval(-historyWindow))
         let end = LoopChartAxis.adjustedEnd(latest)
         let readings = (data?.readings ?? []).filter { $0.date >= start.timeIntervalSince1970 }
         let points: [Point] = readings.enumerated().map { i, r in
@@ -385,7 +394,7 @@ private struct GlucoseChartView: View {
                     x: .value("Date", item.x),
                     y: .value("Glucose level", item.y)
                 )
-                .symbolSize(10)
+                .symbolSize(compact ? 6 : 10)
                 .foregroundStyle(by: .value("Color", item.color))
             }
         }
@@ -414,6 +423,48 @@ private struct GlucoseChartView: View {
                     .foregroundStyle(Color.primary)
                 AxisGridLine(stroke: .init(lineWidth: 0.1, dash: [2, 3]))
                     .foregroundStyle(Color.primary)
+            }
+        }
+        .chartXAxis(compact ? .hidden : .automatic)
+        .font(compact ? .system(size: 9) : nil)
+    }
+}
+
+/// Small widget top line: BG with arrow, then delta and age.
+private struct GlucoseSmallHeaderView: View {
+    let entry: GlucoseWidgetEntry
+
+    var body: some View {
+        if let data = entry.data, let latest = data.latest {
+            let unit = HWFormat.unit(data)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    Text(verbatim: HWFormat.glucose(latest.mgdl, unit: unit))
+                        .font(.system(size: 30, weight: .semibold, design: .rounded))
+                        .strikethrough(entry.isStale)
+                    if !entry.isStale {
+                        Text(verbatim: HWFormat.arrow(data.trendCode))
+                            .font(.system(size: 18, weight: .semibold, design: .rounded))
+                    }
+                }
+                .foregroundStyle(HWFormat.color(latest.mgdl, entry: entry))
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+                Text(verbatim: entry.isStale ? "No recent data · \(HWFormat.age(entry))"
+                                             : "\(HWFormat.delta(data.deltaMgdl, unit: unit)) · \(HWFormat.age(entry))")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(verbatim: "---")
+                    .font(.system(size: 30, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.gray)
+                Text("Open LoopFollow")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
     }
